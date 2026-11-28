@@ -722,6 +722,49 @@ class SpiralRender(BaseRender):
 
 
 @dataclass
+class RenderOrthographicQuery(BaseRender):
+    """Render a single query using an orthographic camera."""
+
+    width: int = 750
+    height: int = 500
+    position: Tuple[float, float, float] = (0.0, -0.5, 0.0)
+    look_at: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    scale: float = 2.0
+
+    def main(self) -> None:
+        """Main function."""
+        _, pipeline, _, _ = eval_setup(
+            self.load_config, eval_num_rays_per_chunk=self.eval_num_rays_per_chunk, test_mode="inference"
+        )
+
+        position = torch.tensor(self.position, dtype=torch.float32)
+        target = torch.tensor(self.look_at, dtype=torch.float32)
+        up = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32)
+
+        view_direction = position - target
+        c2w = camera_utils.viewmatrix(view_direction, up, position)
+        focal = self.height / self.scale
+
+        camera = Cameras(
+            camera_to_worlds=c2w,
+            fx=focal,
+            fy=focal,
+            cx=self.width / 2.0,
+            cy=self.height / 2.0,
+            width=self.width,
+            height=self.height,
+            camera_type=CameraType.ORTHOPHOTO,
+        ).to(pipeline.device)
+
+        with torch.no_grad():
+            outputs = pipeline.model.get_outputs_for_camera(camera)
+
+        image = colormaps.apply_colormap(image=outputs["rgb"])
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        media.write_image(self.output_path, image.cpu().numpy(), fmt="png")
+
+
+@dataclass
 class RenderPerspectiveQuery(BaseRender):
     """Render a single query using a perspective camera."""
 
@@ -741,7 +784,8 @@ class RenderPerspectiveQuery(BaseRender):
         target = torch.tensor(self.look_at, dtype=torch.float32)
         up = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32)
 
-        c2w = camera_utils.viewmatrix(position - target, up, position)
+        view_direction = position - target
+        c2w = camera_utils.viewmatrix(view_direction, up, position)
         focal = self.height / (2.0 * math.tan(math.radians(self.fov_degrees) / 2.0))
         camera = Cameras(
             camera_to_worlds=c2w,
@@ -983,7 +1027,8 @@ Commands = tyro.conf.FlagConversionOff[
     Union[
         Annotated[RenderCameraPath, tyro.conf.subcommand(name="camera-path")],
         Annotated[RenderInterpolated, tyro.conf.subcommand(name="interpolate")],
-        Annotated[RenderPerspectiveQuery, tyro.conf.subcommand(name="query")],
+        Annotated[RenderPerspectiveQuery, tyro.conf.subcommand(name="perspective-query")],
+        Annotated[RenderOrthographicQuery, tyro.conf.subcommand(name="orthographic-query")],
         Annotated[SpiralRender, tyro.conf.subcommand(name="spiral")],
         Annotated[DatasetRender, tyro.conf.subcommand(name="dataset")],
     ]

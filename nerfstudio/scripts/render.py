@@ -62,6 +62,8 @@ from nerfstudio.utils.eval_utils import eval_setup
 from nerfstudio.utils.rich_utils import CONSOLE, ItersPerSecColumn
 from nerfstudio.utils.scripts import run_command
 
+from nerfstudio.cameras.orthographic_rays import OrthographicRayBundle
+
 
 def _render_trajectory_video(
     pipeline: Pipeline,
@@ -720,6 +722,91 @@ class SpiralRender(BaseRender):
             check_occlusions=self.check_occlusions,
         )
 
+@dataclass
+class RenderGroundAlignedOrthographicQuery(BaseRender):
+    """Render a single query using an orthographic ray bundle and a ground alignment rotation matrix"""
+
+
+    width: int = 750
+    height: int = 500
+    position: Tuple[float, float, float] = (0.0, -0.5, 0.0)
+    ground_alignment_data: Optional[Path] = None
+    scene_name: Optional[str] = None
+    scale: float = 1.0
+    output_path: Path = Path("renders")
+
+
+    def main(self) -> None:
+
+        if self.scene_name is None:
+            raise ValueError("--scene-name is required")
+
+        scene_normal = torch.tensor([0.0, 0.0, -1.0], dtype=torch.float32)
+        if self.ground_alignment_data is not None:
+            CONSOLE.log(f"Loading ground alignment data: {self.ground_alignment_data}")
+            ground_alignment_matrix = np.load(self.ground_alignment_data, allow_pickle=False)
+            CONSOLE.log(f"Loaded ground alignment matrix:\n{ground_alignment_matrix}")
+            rotation = torch.as_tensor(ground_alignment_matrix[:3, :3], dtype=torch.float32)
+            CONSOLE.log(f"Loaded rotation matrix for ground alignment:\n{rotation}")
+            scene_normal = torch.as_tensor(ground_alignment_matrix[:, 3], dtype=torch.float32)
+            CONSOLE.log(f"Loaded scene normal for ground alignment:\n{scene_normal}")
+        else:
+            CONSOLE.log("Ground-alignment won't be used for rendering")
+
+        _, pipeline, _, _ = eval_setup(
+            self.load_config,
+            eval_num_rays_per_chunk=self.eval_num_rays_per_chunk,
+            test_mode="inference",
+        )
+
+        device = pipeline.device
+
+        aabb = pipeline.model.scene_box.aabb.to(device)
+        scene_bound_min, scene_bound_max = aabb[0], aabb[1]
+        spacing = max(
+            (scene_bound_max[0] - scene_bound_min[0]).item() / (self.width - 1),
+            (scene_bound_max[1] - scene_bound_min[1]).item() / (self.height - 1),
+        )
+
+        scene_normal = scene_normal.to(device)
+        camera_rotation = torch.tensor([
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+        ], device=device,)
+        position = torch.tensor([0.0, -0.5, 0.0], device=device)
+        c2w = torch.cat(
+            (camera_rotation, position[:, None]),
+            dim=1
+        )
+
+        CONSOLE.log(f"Rendering with parameters:\nHeight: {self.height}, Width: {self.width}, "
+                    f"Spacing: {spacing}, Camera Index {self.camera_idx}")
+
+        ray_generator = OrthographicRayBundle(c2w=c2w)
+        ray_bundle = ray_generator.get_rays(
+            height=self.height,
+            width=self.width,
+            ground_alignment=camera_rotation.T,
+            scene_normal=camera_rotation @ scene_normal,
+            spacing=self.scale / self.height,
+            camera_index=self.camera_idx if self.camera_idx is not None else 0,
+        )
+
+        with torch.no_grad():
+            outputs = pipeline.model.get_outputs_for_camera_ray_bundle(ray_bundle)
+
+        image = colormaps.apply_colormap(image=outputs["rgb"])
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        file_output_path = self.output_path / f"{self.scene_name}.png"
+
+        CONSOLE.log(f"Saving image to {file_output_path}")
+        media.write_image(
+            file_output_path,
+            image.cpu().numpy(),
+            fmt="png"
+        )
+
 
 @dataclass
 class RenderOrthographicQuery(BaseRender):
@@ -730,9 +817,13 @@ class RenderOrthographicQuery(BaseRender):
     position: Tuple[float, float, float] = (0.0, -0.5, 0.0)
     look_at: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     scale: float = 2.0
+    scene_name: Optional[str] = None
 
     def main(self) -> None:
         """Main function."""
+        if self.scene_name is None:
+            raise ValueError("--scene-name is required")
+
         _, pipeline, _, _ = eval_setup(
             self.load_config, eval_num_rays_per_chunk=self.eval_num_rays_per_chunk, test_mode="inference"
         )
@@ -756,12 +847,16 @@ class RenderOrthographicQuery(BaseRender):
             camera_type=CameraType.ORTHOPHOTO,
         ).to(pipeline.device)
 
+        ray_info = get_ray_info(self.scene_name, camera.generate_rays(camera_indices=0, keep_shape=True))
+        CONSOLE.print(f"Ray info:\n{ray_info}")
+
         with torch.no_grad():
             outputs = pipeline.model.get_outputs_for_camera(camera)
 
         image = colormaps.apply_colormap(image=outputs["rgb"])
+        file_output_path = self.output_path / f"{self.scene_name}"
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
-        media.write_image(self.output_path, image.cpu().numpy(), fmt="png")
+        media.write_image(file_output_path, image.cpu().numpy(), fmt="png")
 
 
 @dataclass
@@ -1029,6 +1124,7 @@ Commands = tyro.conf.FlagConversionOff[
         Annotated[RenderInterpolated, tyro.conf.subcommand(name="interpolate")],
         Annotated[RenderPerspectiveQuery, tyro.conf.subcommand(name="perspective-query")],
         Annotated[RenderOrthographicQuery, tyro.conf.subcommand(name="orthographic-query")],
+        Annotated[RenderGroundAlignedOrthographicQuery, tyro.conf.subcommand(name="ground-aligned-orthographic-query")],
         Annotated[SpiralRender, tyro.conf.subcommand(name="spiral")],
         Annotated[DatasetRender, tyro.conf.subcommand(name="dataset")],
     ]

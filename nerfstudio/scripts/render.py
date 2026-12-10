@@ -750,6 +750,8 @@ class RenderGroundAlignedOrthographicQuery(BaseRender):
             CONSOLE.log(f"Loaded rotation matrix for ground alignment:\n{rotation}")
             scene_normal = torch.as_tensor(ground_alignment_matrix[:, 3], dtype=torch.float32)
             CONSOLE.log(f"Loaded scene normal for ground alignment:\n{scene_normal}")
+            normalized_scene_normal = torch.nn.functional.normalize(scene_normal, dim=0)
+            CONSOLE.log(f"Normalized scene normal for ground alignment:\n{normalized_scene_normal}")
         else:
             CONSOLE.log("Ground-alignment won't be used for rendering")
 
@@ -774,7 +776,7 @@ class RenderGroundAlignedOrthographicQuery(BaseRender):
             [0.0, 0.0, -1.0],
             [0.0, 1.0, 0.0],
         ], device=device,)
-        position = torch.tensor([0.0, -0.5, 0.0], device=device)
+        position = torch.tensor(self.position, device=device)
         c2w = torch.cat(
             (camera_rotation, position[:, None]),
             dim=1
